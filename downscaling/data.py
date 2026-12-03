@@ -6,6 +6,10 @@ Layout under ROOT (data/raw/cordex-ml-bench, a symlink to scratch):
   <DOMAIN>_domain/train/<experiment>/target/pr_tasmax_<GCM>_<period>.nc   pr (mm/day), tasmax (K) [time,128,128]
   <DOMAIN>_domain/test/<period>/predictors/<perfect|imperfect>/<GCM>_<years>.nc
   templates/{pr,tasmax}_<DOMAIN>.nc                                   coordinate templates for prediction files
+The US wind experiment (CONUS404, built by scripts/build_wind_data.py, CDB_ROOT=data/raw/conus404-wind) uses the same
+layout with domain US, experiment wind, targets u10/v10/ws10 (m/s) on a 128x128 (y, x) grid with 2-D lat/lon, and
+6 coarse predictors on a 16x16 100 km (y, x) grid. Experiment wind_era5 (CDB_ROOT=data/raw/era5-wind) has the same
+targets but the 15 benchmark predictors from ERA5 on a 16x16 block of the TaiESM1 grid, so it can be driven by the GCM.
 Normalisation statistics are computed from the training years and stored inside checkpoints, not on disk.
 """
 from __future__ import annotations
@@ -21,11 +25,20 @@ import xarray as xr
 _PROJ = Path(__file__).resolve().parents[1]
 ROOT = Path(os.environ.get("CDB_ROOT", _PROJ / "data/raw/cordex-ml-bench"))
 RUNS = Path(os.environ.get("CDB_RUNS", _PROJ / "data/runs"))
-TRAIN_GCM = {"ALPS": "CNRM-CM5", "NZ": "ACCESS-CM2", "SA": "ACCESS-CM2"}
+TRAIN_GCM = {"ALPS": "CNRM-CM5", "NZ": "ACCESS-CM2", "SA": "ACCESS-CM2", "US": "CONUS404", "NY": "CONUS404"}
 TRANSFER_GCM = {"ALPS": "MPI-ESM-LR", "NZ": "EC-Earth3", "SA": "NorESM2-MM"}
-TRAIN_PERIOD = {"ESD_pseudo_reality": "1961-1980", "Emulator_hist_future": "1961-1980_2080-2099"}
+TRAIN_PERIOD = {"ESD_pseudo_reality": "1961-1980", "Emulator_hist_future": "1961-1980_2080-2099", "wind": "1980-1999",
+                "wind_era5": "1980-1999"}
+TRAIN_SOURCE = {"wind_era5": "ERA5"}  # predictor file name prefix when it differs from TRAIN_GCM (targets keep TRAIN_GCM)
 TARGETS = ("pr", "tasmax")
+TARGETS_BY_EXP = {"wind": ("u10", "v10", "ws10"), "wind_era5": ("u10", "v10", "ws10")}  # daily-mean 10 m wind components and speed
+LOG1P = {"pr"}  # log1p before the z-score
+NONNEG = {"pr", "ws10"}  # clipped at 0 after denormalisation
 _DROP = ["time_bnds", "lon_bnds", "lat_bnds", "crs", "height"]  # non-predictor variables present in some files
+
+
+def targets(experiment: str) -> tuple[str, ...]:
+    return TARGETS_BY_EXP.get(experiment, TARGETS)
 
 
 def experiment_dir(domain: str, experiment: str) -> Path:
@@ -65,13 +78,16 @@ def open_predictors(path) -> tuple[np.ndarray, list[str], xr.Dataset]:
     return x, names, ds
 
 
-def open_targets(path) -> tuple[np.ndarray, xr.Dataset]:
-    """-> y [N,2,H,W] float32 (pr in mm/day, tasmax in K; NaN kept), dataset."""
+def open_targets(path, names=TARGETS) -> tuple[np.ndarray, xr.Dataset]:
+    """-> y [N,len(names),H,W] float32 (pr in mm/day, tasmax in K, wind in m/s; NaN kept), dataset."""
     ds = xr.open_dataset(path).drop_vars(_DROP, errors="ignore")
-    pr = ds["pr"].values.astype(np.float32)
-    if ds["pr"].attrs.get("units", "").startswith("kg"):  # kg m-2 s-1 -> mm/day
-        pr = pr * 86400.0
-    return np.stack([pr, ds["tasmax"].values.astype(np.float32)], 1), ds
+    ys = []
+    for v in names:
+        a = ds[v].values.astype(np.float32)
+        if v == "pr" and ds[v].attrs.get("units", "").startswith("kg"):  # kg m-2 s-1 -> mm/day
+            a = a * 86400.0
+        ys.append(a)
+    return np.stack(ys, 1), ds
 
 
 def sampling_grid(coarse: xr.Dataset, fine: xr.Dataset) -> np.ndarray:
@@ -104,8 +120,9 @@ def sampling_grid(coarse: xr.Dataset, fine: xr.Dataset) -> np.ndarray:
 def load_training(domain: str, experiment: str, val_years) -> dict:
     d = experiment_dir(domain, experiment)
     gcm, period = TRAIN_GCM[domain], TRAIN_PERIOD[experiment]
-    x, names, dsx = open_predictors(d / f"predictors/{gcm}_{period}.nc")
-    y, dsy = open_targets(d / f"target/pr_tasmax_{gcm}_{period}.nc")
+    x, names, dsx = open_predictors(d / f"predictors/{TRAIN_SOURCE.get(experiment, gcm)}_{period}.nc")
+    names_y = targets(experiment)
+    y, dsy = open_targets(d / f"target/{'_'.join(names_y)}_{gcm}_{period}.nc", names_y)
     assert np.array_equal(dates(dsx), dates(dsy)), "predictor and target dates differ"
     static = xr.open_dataset(next((d / "predictors").glob("[Ss]tatic*.nc")))
     orog = static["orog"].values.astype(np.float32)
@@ -113,13 +130,14 @@ def load_training(domain: str, experiment: str, val_years) -> dict:
     years = np.array([int(s[:4]) for s in dates(dsy)])
     val = np.isin(years, list(val_years))
     tr = ~val
-    logpr = np.log1p(np.maximum(y[tr, 0], 0))
+    ytr = [np.log1p(np.maximum(y[tr, k], 0)) if v in LOG1P else y[tr, k] for k, v in enumerate(names_y)]
     stats = dict(
         x_names=names,
+        y_names=list(names_y),
         x_mean=np.nanmean(x[tr], (0, 2, 3)).tolist(),
         x_std=np.nanstd(x[tr], (0, 2, 3)).tolist(),
-        y_mean=[float(np.nanmean(logpr)), float(np.nanmean(y[tr, 1]))],
-        y_std=[float(np.nanstd(logpr)), float(np.nanstd(y[tr, 1]))],
+        y_mean=[float(np.nanmean(a)) for a in ytr],
+        y_std=[float(np.nanstd(a)) for a in ytr],
         orog_min=float(np.nanmin(orog)),
         orog_max=float(np.nanmax(orog)),
     )
@@ -136,15 +154,21 @@ def norm_x(x: torch.Tensor, s: dict) -> torch.Tensor:
 
 
 def norm_y(y: torch.Tensor, s: dict) -> torch.Tensor:
-    """pr -> log1p then z-score; tasmax -> z-score. NaN stays NaN (masked in the losses)."""
+    """LOG1P variables (pr) -> log1p then z-score; the rest -> z-score. NaN stays NaN (masked in the losses)."""
     y = y.clone()
-    y[:, 0] = torch.log1p(y[:, 0].clamp_min(0))
-    return (y - _t(s["y_mean"], y).view(1, 2, 1, 1)) / _t(s["y_std"], y).view(1, 2, 1, 1)
+    for k, v in enumerate(s.get("y_names", TARGETS)):
+        if v in LOG1P:
+            y[:, k] = torch.log1p(y[:, k].clamp_min(0))
+    return (y - _t(s["y_mean"], y).view(1, -1, 1, 1)) / _t(s["y_std"], y).view(1, -1, 1, 1)
 
 
 def denorm_y(z: torch.Tensor, s: dict) -> torch.Tensor:
-    y = z * _t(s["y_std"], z).view(1, 2, 1, 1) + _t(s["y_mean"], z).view(1, 2, 1, 1)
-    y[:, 0] = torch.expm1(y[:, 0]).clamp_min(0)
+    y = z * _t(s["y_std"], z).view(1, -1, 1, 1) + _t(s["y_mean"], z).view(1, -1, 1, 1)
+    for k, v in enumerate(s.get("y_names", TARGETS)):
+        if v in LOG1P:
+            y[:, k] = torch.expm1(y[:, k])
+        if v in NONNEG:
+            y[:, k] = y[:, k].clamp_min(0)
     return y
 
 

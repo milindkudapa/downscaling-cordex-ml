@@ -78,17 +78,17 @@ def main():
     if args.fold is not None:
         tr = tr[years[tr] % args.folds != args.fold]
         assert len(tr), "the fold holds out every training year"
-    n_x, hw = x.shape[1], x.shape[2] * x.shape[3]
+    n_x, hw, n_y = x.shape[1], x.shape[2] * x.shape[3], y.shape[1]
     print(f"{args.domain}/{args.experiment}/{stage}: train {len(tr)} days, val {len(va)} days ({args.val_years}), "
           f"x {tuple(x.shape)}, y {tuple(y.shape)}, {dev}", flush=True)
 
-    net = make_net(stage, n_x, hw, args.base).to(dev)
+    net = make_net(stage, n_x, hw, args.base, n_y).to(dev)
     print(f"params {sum(q.numel() for q in net.parameters()) / 1e6:.1f}M", flush=True)
     MU = None  # flow stage: mean prediction for every day, precomputed once
     if stage == "flow":
         def load_mean(path):
             ck = torch.load(path, map_location=dev, weights_only=False)
-            m = make_net("mean", n_x, hw, ck["args"]["base"]).to(dev)
+            m = make_net("mean", n_x, hw, ck["args"]["base"], n_y).to(dev)
             m.load_state_dict(ck["net"])
             return m.eval().requires_grad_(False), ck["args"]
 
@@ -99,7 +99,7 @@ def main():
                 with ac():
                     MU[idx[i:i + 256].to(dev)] = m(cond, ctx).float()
 
-        MU = torch.empty(len(x), 2, *y.shape[-2:], device=dev)
+        MU = torch.empty(len(x), n_y, *y.shape[-2:], device=dev)
         fill(load_mean(args.mean_ckpt or out.parent / "mean/best.pt")[0], torch.arange(len(x)))
         folds = sorted(out.parent.glob("mean_fold*/best.pt"))
         for f in folds:  # cross-fitting: a training day gets the mean of the net that did not see its year
@@ -118,12 +118,12 @@ def main():
     res_std = None
     if stage == "flow":  # scale of the residual the flow model has to generate (deterministic given the mean net)
         with torch.no_grad():
-            s, n = torch.zeros(2, device=dev), torch.zeros(2, device=dev)
+            s, n = torch.zeros(n_y, device=dev), torch.zeros(n_y, device=dev)
             for i in range(0, len(tr), 256):
                 cond, ctx, yb, mask, mu = batch(tr[i:i + 256])
                 s += (((yb - mu) * mask) ** 2).sum((0, 2, 3))
                 n += mask.sum((0, 2, 3))
-            res_std = (s / n).sqrt().view(1, 2, 1, 1)
+            res_std = (s / n).sqrt().view(1, -1, 1, 1)
         print(f"residual std (normalised units): {res_std.flatten().tolist()}", flush=True)
 
     def loss_fn(idx):
@@ -145,7 +145,7 @@ def main():
         enet = ema.module if ema else net
         enet.eval()
         tot, n = 0.0, 0
-        se, cnt = torch.zeros(2, device=dev), torch.zeros(2, device=dev)
+        se, cnt = torch.zeros(n_y, device=dev), torch.zeros(n_y, device=dev)
         for i in range(0, len(va), 128):
             idx = va[i:i + 128]
             cond, ctx, yb, mask, mu = batch(idx)
@@ -163,17 +163,17 @@ def main():
         m = {"val/loss": tot / n}
         if stage == "mean":
             rm = (se / cnt).sqrt().tolist()
-            m.update({"val/rmse_pr": rm[0], "val/rmse_tasmax": rm[1]})
+            m.update({f"val/rmse_{v}": r for v, r in zip(st["y_names"], rm)})
             key = m["val/loss"]
         else:  # small fixed ensemble on the first 32 val days with the EMA weights
             cond, ctx, yb, mask, mu = batch(va[:32])
             with ac():
-                samples = torch.stack([mu + res_std * sample(enet, torch.cat([cond, mu], 1), ctx, steps=16) for _ in range(8)])
+                samples = torch.stack([mu + res_std * sample(enet, torch.cat([cond, mu], 1), ctx, steps=16, out_ch=n_y) for _ in range(8)])
             phys = torch.stack([D.denorm_y(s_, st) for s_ in samples])
             yp = D.denorm_y(yb, st)
             m["val/crps_norm"] = crps(samples, yb, mask).item()
-            m["val/crps_pr"] = crps(phys[:, :, 0], yp[:, 0], mask[:, 0]).item()
-            m["val/crps_tasmax"] = crps(phys[:, :, 1], yp[:, 1], mask[:, 1]).item()
+            for k, v in enumerate(st["y_names"]):
+                m[f"val/crps_{v}"] = crps(phys[:, :, k], yp[:, k], mask[:, k]).item()
             key = m["val/crps_norm"]
         net.train()
         return m, key

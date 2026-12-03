@@ -105,6 +105,90 @@ Southern Alps): the MSE-in-log-space mean under-predicts the mean. The tasmax RA
 bins above 64 (the corners of the 2-D spectrum), where the target has a noise floor the smooth mean lacks; below k=64
 the spectra agree within 2 dB. Both should be fixed by the sampled residuals, which is the point of the flow stage.
 
+## Wind over the US (CONUS404) and Sup3rCC
+
+The benchmark has no wind target, so `scripts/build_wind_data.py` builds one in the same layout from CONUS404 (USGS
+HyTEST zarr, anonymous): a 128x128 box at 4 km over the southern Great Plains (centre 37.0N 100.0W), targets `u10`,
+`v10`, `ws10` (daily-mean 10 m components and speed, m/s) from the hourly fields, six daily surface predictors
+(`u10 v10 t2 q2 psfc pblh`) block-averaged to 16x16 at 100 km, train 1980-1999, test 2000-2019. The same information
+as Sup3rCC's inputs. `scripts/fetch_sup3rcc_wind.py` subsets Sup3rCC v0.2.2 (TaiESM1) hourly 10 m wind speed to the
+box as daily means (`data/raw/sup3rcc/ws10_taiesm1_2000-2019.nc`); `scripts/compare_sup3rcc.py` compares
+climatologies (Sup3rCC is a climate realisation, not the historical weather, so no day-by-day scores for it).
+
+```bash
+.venv/bin/python scripts/build_wind_data.py            # ~45 min, ~300 GB of S3 reads, resumable per year
+.venv/bin/python scripts/fetch_sup3rcc_wind.py         # ~80 min
+export CDB_ROOT=data/raw/conus404-wind                 # then the usual jobs with DOMAIN=US,EXP=wind
+.venv/bin/python scripts/compare_sup3rcc.py            # figs/wind_*.png, figs/wind_stats.json
+```
+
+Results (test 2000-2019, 10 members, cross-fitted flow; mean net best at step 14k, flow at 24k, ~5 GPU-hours total):
+
+| | u10 | v10 | ws10 |
+|---|---|---|---|
+| ensemble-mean RMSE (m/s) | 0.21 | 0.24 | 0.38 |
+| CRPS (m/s) | 0.10 | 0.12 | 0.19 |
+| spread (m/s) | 0.15 | 0.17 | 0.25 |
+| mean bias map, RMS (m/s) | 0.01 | 0.01 | 0.03 |
+| annual-max bias map, RMS (m/s) | 0.09 | 0.09 | 0.27 |
+| RALSD (dB^2) | 0.02 | 0.01 | 0.01 |
+
+For scale, the daily-mean 10 m speed over the box has mean 3.85 and std 1.40 m/s, so the ensemble-mean RMSE is about
+a quarter of the day-to-day variability. The task is easier than the benchmark's: the predictors contain the coarse
+10 m wind itself (as in Sup3rCC), while CORDEX-ML-Bench predicts pr/tasmax from free-atmosphere fields.
+
+Against Sup3rCC (TaiESM1, bias-corrected to WTK/HRRR, so part of the difference is dataset disagreement with
+CONUS404): Sup3rCC's 2000-2019 mean 10 m speed over the box is 4.42 m/s vs 3.85 in CONUS404 (mean-map bias RMS 0.61
+m/s, pattern correlation 0.76, Weibull shape 2.68 vs 2.87, mean annual maximum 10.9 vs 10.2 m/s); ours sits on the
+truth climatology (mean-map bias RMS 0.03 m/s) because it is trained on it. The comparable claim is therefore about
+realism and calibration (spectra, tails, rank histograms in `figs/wind_*.png`), not about which product is "right"
+for the Great Plains. Sup3rCC has no per-input ensemble, so CRPS and spread have no counterpart there.
+On those: one flow member reproduces the truth PDF (Weibull k 2.91 vs 2.87), the upper quantiles out to the
+1-in-10,000 pixel-day, the spatial spectrum and the seasonal cycle; Sup3rCC's spectrum has the right slope but sits
+~40% high (its larger variance), and its tail is heavier up to the 1-in-1,000 level. Our ensemble is still
+under-dispersed (ws10 spread/skill 0.67, U-shaped rank histogram with 13% of truths outside the ensemble).
+
+### Same-GCM test (experiment `wind_era5`)
+
+TaiESM1 publishes no daily 10 m wind components, so this model takes the benchmark's 15 pressure-level predictors
+`{q,t,u,v,z}_{500,700,850}` on a 16x16 block of the TaiESM1 grid. It is trained on ERA5 (which drives CONUS404) and
+applied to ERA5 2000-2019 (day by day) and to TaiESM1 2000-2019 quantile-mapped to ERA5 (the same GCM run Sup3rCC
+downscales). Daily-mean 10 m speed, 2000-2019 (`figs/wind_*.png`, `figs/wind_stats.json`):
+
+| product | mean | p99 | mean annual max | mean-map bias RMS vs CONUS404 | mean bias vs 27 ASOS stations | station-pattern corr |
+|---|---|---|---|---|---|---|
+| CONUS404 | 3.85 | 8.03 | 10.2 | 0 | -1.26 | 0.43 |
+| Sup3rCC, TaiESM1 | 4.42 | 9.34 | 10.9 | 0.61 | -0.66 | 0.43 |
+| ours, TaiESM1-driven | 3.85 | 7.66 | 9.2 | 0.03 | -1.27 | 0.44 |
+| ours, ERA5-driven | 3.84 | 7.84 | 9.5 | 0.03 | -1.28 | 0.45 |
+
+ERA5-driven, day by day against CONUS404: ws10 ensemble-mean RMSE 0.63 m/s, CRPS 0.34, spread 0.43 (spread/skill
+0.68). The GCM-driven run reproduces the CONUS404 climatology but its extremes are too weak (p99 -0.37, annual max
+-1.0 m/s); Sup3rCC's are too strong (+1.3, +0.7). Against ASOS both CONUS404 and everything trained on it are 1.3 m/s
+too slow (stations are open airport sites, the grid is a 4 km average); Sup3rCC, tuned to the windier WTK/HRRR, is
+closer to the stations on the mean (-0.66) and the tail, and no product resolves the station-to-station pattern
+(r ~ 0.43 for all). Which product is better therefore depends on the reference: CONUS404 favours ours, ASOS favours
+Sup3rCC's level, and neither reference is the ground truth for a 4 km cell.
+
+### Upstate New York (region `NY`, Maple Ridge wind farm)
+
+`slurm/wind_region.sh NY` repeats the same-GCM test on a box centred on the Maple Ridge wind farm, Tug Hill
+(43.75N 75.55W; regions are defined in `scripts/regions.py`, selected with `WIND_DOMAIN`). ERA5 predictors come from
+WeatherBench2 at 1.5 deg (`fetch_era5_taiesm1.py --source wb2`, about an hour for 40 years; correlation > 0.993 with
+the CDS-derived fields over the Great Plains). Daily-mean 10 m speed, 2000-2019 (`figs/wind_NY_*`):
+
+| product | box mean | box p99 | bias map RMS vs CONUS404 | pattern corr | wind-farm pixel mean | wind-farm pixel p99 | mean bias vs 32 ASOS stations | station corr |
+|---|---|---|---|---|---|---|---|---|
+| CONUS404 | 3.35 | 10.55 | 0 | 1 | 4.76 | 10.8 | -0.33 | 0.65 |
+| Sup3rCC, TaiESM1 | 3.52 | 9.73 | 0.77 | 0.80 | 4.23 | 9.0 | -0.05 | 0.79 |
+| ours, TaiESM1-driven | 3.30 | 10.14 | 0.08 | 0.999 | 4.72 | 11.0 | -0.36 | 0.65 |
+| ours, ERA5-driven | 3.30 | 10.34 | 0.06 | 1.000 | 4.72 | 10.5 | -0.37 | 0.65 |
+
+ERA5-driven, day by day against CONUS404: ws10 ensemble-mean RMSE 0.62 m/s, CRPS 0.31, spread 0.39. Same picture as
+the Great Plains: ours reproduces CONUS404 (including the ridge-top wind farm pixel and its seasonal cycle), Sup3rCC
+differs from CONUS404 pixel by pixel (ridges weaker, valleys and lake shore stronger) but agrees better with the ASOS
+stations in both level and station-to-station pattern.
+
 ## Layout
 
 ```
@@ -115,8 +199,11 @@ downscaling/bench_eval/  official diagnostics.py / indices.py (vendored)
 scripts/train.py         mean or flow stage, resumable
 scripts/predict.py       benchmark-format predictions (ensemble or deterministic)
 scripts/evaluate.py      official metrics reduced as in the paper's scorecards (RMS over the domain) + ensemble scores
+scripts/figures.py       result figures for the three benchmark domains
+scripts/build_wind_data.py, fetch_sup3rcc_wind.py, fetch_era5_taiesm1.py, build_era5_wind.py, fetch_asos_wind.py,
+  compare_sup3rcc.py, regions.py   wind datasets and the Sup3rCC comparison (slurm/wind_region.sh runs all of it)
 slurm/                   train.sbatch, predict.sbatch, chain.sh
-tests/test_smoke.py      synthetic end-to-end check
+tests/test_smoke.py      synthetic end-to-end check (pr/tasmax on lat/lon, wind on y/x)
 notes/                   the project notes (PDF)
 ```
 

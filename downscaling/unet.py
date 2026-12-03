@@ -78,7 +78,7 @@ class UNet(nn.Module):
         return self.out(h)
 
 
-def make_net(stage, n_x, hw, base):
-    """stage 'mean': (predictors + orog) -> (pr, tasmax). stage 'flow': (r_t, predictors + orog, mu) -> velocity."""
-    in_ch = n_x + 1 if stage == "mean" else n_x + 5
-    return UNet(in_ch, 2, ctx_dim=n_x * hw, base=base)
+def make_net(stage, n_x, hw, base, n_y=2):
+    """stage 'mean': (predictors + orog) -> n_y targets. stage 'flow': (r_t, predictors + orog, mu) -> velocity."""
+    in_ch = n_x + 1 if stage == "mean" else n_x + 1 + 2 * n_y
+    return UNet(in_ch, n_y, ctx_dim=n_x * hw, base=base)

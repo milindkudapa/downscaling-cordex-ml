@@ -16,4 +16,5 @@ Generative downscaling (U-Net mean + flow-matching residual) on CORDEX-ML-Bench.
 - Normalisation stats are computed from the training years and saved inside checkpoints; nothing is cached on disk.
 
 ## Checks
-- `.venv/bin/python tests/test_smoke.py` runs the whole pipeline on synthetic data (CPU, ~1 min). Run it after touching `downscaling/` or `scripts/`.
+- `.venv/bin/python tests/test_smoke.py` runs the whole pipeline on synthetic data (CPU, ~5 min on 8 free cores). Run it after touching `downscaling/` or `scripts/`. The session node is shared and often overloaded (torch spawns 64 threads and crawls); if `uptime` shows load > 32, submit it instead: `sbatch --account=glab --partition=short --cpus-per-task=8 --mem=32G --time=01:30:00 --export=ALL,OMP_NUM_THREADS=8 --wrap "cd $PWD && .venv/bin/python tests/test_smoke.py"`.
+- Targets are per experiment (`data.py: TARGETS_BY_EXP`, default pr/tasmax); the US wind experiment uses `CDB_ROOT=data/raw/conus404-wind`, `DOMAIN=US`, `EXP=wind` (README, Wind section).
