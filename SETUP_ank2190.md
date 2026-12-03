@@ -120,11 +120,36 @@ coordinates for wind (no `member` with `--deterministic`).
 Cost per 20-year file with 10 members x 32 steps: 2.5 to 4.5 GPU-hours on an A40/A100 and about 15 GB of RAM;
 files are 6 to 12 GB. Cost scales with members x steps.
 
-## 5. Run it as a SLURM job
+## 5. Request a GPU and run it as a SLURM job
 
-Edit the header of `slurm/predict.sbatch` for Insomnia: replace `--account=glab`, `--partition=short` and
-`--constraint="a100|a40"` with your Insomnia account, partition and GPU request (ask your group or check the
-Insomnia documentation). Then:
+Do not run models on the Insomnia login node (`insomnia.rcs.columbia.edu`). Request a compute node first.
+
+**Find your account name.** Jobs are charged to your group's account. Ask your PI, or list the accounts you belong to:
+
+```bash
+sacctmgr show assoc user=$USER format=account%20,partition%20
+```
+
+**Interactive GPU session**, for the quick test and short runs (here 2 hours, 1 GPU):
+
+```bash
+srun --pty -t 0-02:00 --gres=gpu:1 --mem=64G -c 8 -A ACCOUNT /bin/bash
+cd /path/to/your/insomnia/scratch/climate-downscaling/code
+nvidia-smi                       # confirms you are on a GPU node
+```
+
+**Batch job**, for full 10-member runs (2.5 to 4.5 hours per file). `slurm/predict.sbatch` still has Ginsburg
+settings. Change its header lines to:
+
+```bash
+#SBATCH --account=ACCOUNT          # your Insomnia account
+#SBATCH --gres=gpu:1               # one GPU; delete the --constraint="a100|a40" line
+#SBATCH --time=12:00:00            # within your account's time limit
+#SBATCH --mem=64G
+```
+
+Delete `#SBATCH --partition=short` unless your group uses a named partition. If you need a specific GPU type, the
+Insomnia docs list the `--gres` form for it. Then submit:
 
 ```bash
 # wind models need CDB_ROOT exported; --export=ALL passes it to the job
@@ -135,7 +160,13 @@ unset CDB_ROOT
 sbatch --export=ALL,DOMAIN=NZ,EXP=ESD_pseudo_reality,EXTRA="--flow flow_xfit --only historical/predictors/perfect/ACCESS-CM2" slurm/predict.sbatch
 ```
 
-Logs go to `code/logs/`.
+Watch and manage jobs with `squeue -u $USER`, `sacct -j JOBID` and `scancel JOBID`. Logs go to `code/logs/`.
+
+**Insomnia documentation** (account names, GPU types, time limits and examples):
+- Getting started: https://columbiauniversity.atlassian.net/wiki/spaces/rcs/pages/62145140/Insomnia+Getting+Started
+- Submitting jobs: https://columbiauniversity.atlassian.net/wiki/spaces/rcs/pages/62145134/Insomnia+-+Submitting+Jobs
+- Job examples, including GPU jobs: https://columbiauniversity.atlassian.net/wiki/spaces/rcs/pages/62145126/Insomnia+-+Job+Examples
+- Help: hpc-support@columbia.edu
 
 ## 6. Score the predictions
 
